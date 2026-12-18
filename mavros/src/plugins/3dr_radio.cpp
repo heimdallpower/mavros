@@ -27,6 +27,7 @@ class TDRRadioPlugin : public plugin::PluginBase {
 public:
 	TDRRadioPlugin() : PluginBase(),
 		nh("~"),
+		tdr_radio_nh("~tdr_radio"),
 		has_radio_status(false),
 		diag_added(false),
 		low_rssi(0)
@@ -39,6 +40,7 @@ public:
 		nh.param("tdr_radio/low_rssi", low_rssi, 40);
 
 		status_pub = nh.advertise<mavros_msgs::RadioStatus>("radio_status", 10);
+		send_radio_status_sub = tdr_radio_nh.subscribe("send_radio_status", 10, &TDRRadioPlugin::radio_status_cb, this);
 
 		enable_connection_cb();
 	}
@@ -53,6 +55,8 @@ public:
 
 private:
 	ros::NodeHandle nh;
+	ros::NodeHandle tdr_radio_nh;
+	ros::Subscriber send_radio_status_sub;
 
 	bool has_radio_status;
 	bool diag_added;
@@ -62,6 +66,23 @@ private:
 
 	std::mutex diag_mutex;
 	mavros_msgs::RadioStatus::Ptr last_status;
+
+	/* -*- callbacks -*- */
+
+	void radio_status_cb(const mavros_msgs::RadioStatus::ConstPtr &msg)
+	{
+		mavlink::common::msg::RADIO_STATUS rst = {};
+
+		rst.rssi = msg->rssi;
+		rst.remrssi = msg->remrssi;
+		rst.txbuf = msg->txbuf;
+		rst.noise = msg->noise;
+		rst.remnoise = msg->remnoise;
+		rst.rxerrors = msg->rxerrors;
+		rst.fixed = msg->fixed;
+
+		UAS_FCU(m_uas)->send_message(rst);
+	}
 
 	/* -*- message handlers -*- */
 
