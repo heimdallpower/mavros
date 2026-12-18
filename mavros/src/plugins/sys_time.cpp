@@ -326,7 +326,7 @@ private:
 		uint64_t now_ns = ros::Time::now().toNSec();
 
 		if (tsync.tc1 == 0) {
-			send_timesync_msg(now_ns, tsync.ts1);
+			send_timesync_msg(now_ns, tsync.ts1, msg->sysid, msg->compid);
 			return;
 		}
 		else if (tsync.tc1 > 0) {
@@ -351,7 +351,7 @@ private:
 	{
 		auto ts_mode = m_uas->get_timesync_mode();
 		if (ts_mode == TSM::MAVLINK) {
-			send_timesync_msg(0, ros::Time::now().toNSec());
+			send_timesync_msg(0, ros::Time::now().toNSec(), m_uas->get_tgt_system(), m_uas->get_tgt_component());
 		} else if (ts_mode == TSM::ONBOARD) {
 			// Calculate offset between CLOCK_REALTIME (ros::WallTime) and CLOCK_MONOTONIC
 			uint64_t realtime_now_ns = ros::Time::now().toNSec();
@@ -361,11 +361,13 @@ private:
 		}
 	}
 
-	void send_timesync_msg(uint64_t tc1, uint64_t ts1)
+	void send_timesync_msg(uint64_t tc1, uint64_t ts1, uint8_t target_system, uint8_t target_component)
 	{
 		mavlink::common::msg::TIMESYNC tsync {};
 		tsync.tc1 = tc1;
 		tsync.ts1 = ts1;
+		tsync.target_system = target_system;
+		tsync.target_component = target_component;
 
 		UAS_FCU(m_uas)->send_message_ignore_drop(tsync);
 	}
