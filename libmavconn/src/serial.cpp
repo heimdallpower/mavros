@@ -36,19 +36,29 @@ using mavlink::mavlink_message_t;
 #define PFX	"mavconn: serial"
 #define PFXd	PFX "%zu: "
 
+static constexpr auto REOPEN_INTERVAL = std::chrono::milliseconds(100);
+
 
 MAVConnSerial::MAVConnSerial(uint8_t system_id, uint8_t component_id,
 		std::string device, unsigned baudrate, bool hwflow) :
 	MAVConnInterface(system_id, component_id),
 	io_service(),
 	serial_dev(io_service),
+	device(device),
+	baudrate(baudrate),
+	hwflow(hwflow),
 	tx_in_progress(false),
 	tx_q {},
 	rx_buf {}
 {
-	using SPB = boost::asio::serial_port_base;
-
 	CONSOLE_BRIDGE_logInform(PFXd "device: %s @ %d bps", conn_id, device.c_str(), baudrate);
+
+	open();
+}
+
+void MAVConnSerial::open()
+{
+	using SPB = boost::asio::serial_port_base;
 
 	try {
 		serial_dev.open(device);
@@ -130,19 +140,43 @@ void MAVConnSerial::connect(
 			});
 }
 
+void MAVConnSerial::reopen()
+{
+	// Blocks the io thread, so nothing is read or written until the device is back.
+	while (!io_service.stopped()) {
+		error_code ignored;
+		serial_dev.close(ignored);
+		std::this_thread::sleep_for(REOPEN_INTERVAL);
+
+		try {
+			open();
+			CONSOLE_BRIDGE_logInform(PFXd "device reopened", conn_id);
+			break;
+		}
+		catch (DeviceError &) {
+			// not back yet
+		}
+	}
+
+	// Drop messages from before the loss, but not the one an unfinished write handler still refers to.
+	lock_guard lock(mutex);
+	tx_q.erase(tx_q.begin() + (tx_in_progress ? 1 : 0), tx_q.end());
+}
+
 void MAVConnSerial::close()
 {
+	// Join before locking: the io thread may be in reopen() or waiting for the mutex.
+	io_service.stop();
+
+	if (io_thread.joinable())
+		io_thread.join();
+
 	lock_guard lock(mutex);
 	if (!is_open())
 		return;
 
 	serial_dev.cancel();
 	serial_dev.close();
-
-	io_service.stop();
-
-	if (io_thread.joinable())
-		io_thread.join();
 
 	io_service.reset();
 
@@ -218,11 +252,11 @@ void MAVConnSerial::do_read(void)
 			[sthis] (error_code error, size_t bytes_transferred) {
 				if (error) {
 					CONSOLE_BRIDGE_logError(PFXd "receive: %s", sthis->conn_id, error.message().c_str());
-					sthis->close();
-					return;
+					sthis->reopen();
+				} else {
+					sthis->parse_buffer(PFX, sthis->rx_buf.data(), sthis->rx_buf.size(), bytes_transferred);
 				}
 
-				sthis->parse_buffer(PFX, sthis->rx_buf.data(), sthis->rx_buf.size(), bytes_transferred);
 				sthis->do_read();
 			});
 }
@@ -245,8 +279,11 @@ void MAVConnSerial::do_write(bool check_tx_state)
 				assert(bytes_transferred <= buf_ref.len);
 
 				if (error) {
+					// If the device is gone, the pending read fails too and reopens it.
 					CONSOLE_BRIDGE_logError(PFXd "write: %s", sthis->conn_id, error.message().c_str());
-					sthis->close();
+					lock_guard lock(sthis->mutex);
+					sthis->tx_q.clear();
+					sthis->tx_in_progress = false;
 					return;
 				}
 
