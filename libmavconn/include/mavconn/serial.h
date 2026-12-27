@@ -25,6 +25,9 @@
 namespace mavconn {
 /**
  * @brief Serial interface
+ *
+ * If the device is lost after connect(), e.g. a USB adapter that drops off the bus,
+ * it is reopened by the same path until it is back. The closed callback is not called.
  */
 class MAVConnSerial : public MAVConnInterface,
 	public std::enable_shared_from_this<MAVConnSerial> {
@@ -59,12 +62,17 @@ private:
 	boost::asio::io_service io_service;
 	std::thread io_thread;
 	boost::asio::serial_port serial_dev;
+	const std::string device;
+	const unsigned baudrate;
+	const bool hwflow;
 
 	std::atomic<bool> tx_in_progress;
 	std::deque<MsgBuffer> tx_q;
 	std::array<uint8_t, MsgBuffer::MAX_SIZE> rx_buf;
 	std::recursive_mutex mutex;
 
+	void open();
+	void reopen();
 	void do_read();
 	void do_write(bool check_tx_state);
 };

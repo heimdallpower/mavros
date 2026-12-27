@@ -15,6 +15,10 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
 
 #include <mavconn/interface.h>
 #include <mavconn/serial.h>
@@ -173,6 +177,70 @@ TEST(SERIAL, open_error)
 {
 	MAVConnInterface::Ptr serial;
 	ASSERT_THROW(serial = std::make_shared<MAVConnSerial>(42, 200, "/some/magic/not/exist/path", 57600), DeviceError);
+}
+
+// A pseudo terminal behind a fixed symlink, like a USB adapter with a udev name
+static int plug_in(const std::string &link) {
+	const int fd = posix_openpt(O_RDWR | O_NOCTTY);
+	EXPECT_EQ(0, grantpt(fd));
+	EXPECT_EQ(0, unlockpt(fd));
+	EXPECT_EQ(0, symlink(ptsname(fd), link.c_str()));
+	return fd;
+}
+
+static void unplug(int fd, const std::string &link) {
+	unlink(link.c_str());
+	::close(fd);
+}
+
+TEST(SERIAL, reopen_after_device_loss)
+{
+	const std::string link = "/tmp/mavconn_test_serial_" + std::to_string(getpid());
+	std::atomic<bool> closed{false};
+
+	int fd = plug_in(link);
+	auto serial = std::make_shared<MAVConnSerial>(42, 200, link, 57600);
+	serial->connect([](const mavlink_message_t *, const Framing) {}, [&]() { closed = true; });
+
+	// The heartbeat sent through the link is echoed back, which tests both directions
+	auto echo_works = [&]() {
+		const auto rx_before = serial->get_status().packet_rx_success_count;
+		for (int i = 0; i < 50; i++) {
+			if (serial->is_open())
+				send_heartbeat(serial.get());
+
+			uint8_t buf[512];
+			pollfd pfd{fd, POLLIN, 0};
+			if (poll(&pfd, 1, 100) > 0) {
+				const auto n = read(fd, buf, sizeof(buf));
+				if (n > 0)
+					EXPECT_EQ(n, write(fd, buf, n));
+			}
+			if (serial->get_status().packet_rx_success_count != rx_before)
+				return true;
+		}
+		return false;
+	};
+	EXPECT_TRUE(echo_works());
+
+	for (int i = 0; i < 2; i++) {
+		unplug(fd, link);
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+		EXPECT_FALSE(serial->is_open());
+
+		fd = plug_in(link);
+		EXPECT_TRUE(echo_works());
+	}
+	EXPECT_FALSE(closed);
+
+	// close() must also end the reopen attempts
+	unplug(fd, link);
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	serial->close();
+	fd = plug_in(link);
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	EXPECT_FALSE(serial->is_open());
+	unplug(fd, link);
 }
 
 #if 0
